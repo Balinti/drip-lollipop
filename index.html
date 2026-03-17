@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CHOMPED — Spin to Survive | Free Hyper-Casual Game</title>
+  <meta name="description" content="You ARE the lollipop. Tap to spin and dodge incoming bite rings before you get eaten alive. How long can you survive? Free browser game, no download.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta property="og:title" content="CHOMPED — Spin to Survive">
+  <meta property="og:description" content="Tap to snap-rotate your candy. Dodge the teeth. Survive as long as you can.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="keywords" content="hyper casual game, browser game, lollipop game, free online game, tap game, candy game, arcade game">
+  <meta name="theme-color" content="#0D0D1A">
+  <link rel="canonical" href="https://balinti.github.io/drip-lollipop/">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0D0D1A;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-family: 'Arial Black', 'Arial Bold', Arial, sans-serif;
+      touch-action: none;
+      user-select: none;
+    }
+    #gameContainer {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100%;
+      max-height: 750px;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="gameCanvas"></canvas>
+</div>
+<script>
+(function() {
+  'use strict';
+
+  // ─── CANVAS SETUP ──────────────────────────────────────────────────────────
+  const container = document.getElementById('gameContainer');
+  const canvas    = document.getElementById('gameCanvas');
+  const ctx       = canvas.getContext('2d');
+  let W, H, DPR;
+
+  function resize() {
+    const rect = container.getBoundingClientRect();
+    W = rect.width;
+    H = rect.height;
+    DPR = window.devicePixelRatio || 1;
+    canvas.width  = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width  = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  resize();
+  window.addEventListener('resize', () => { resize(); });
+
+  // ─── CONSTANTS ─────────────────────────────────────────────────────────────
+  const FLAVOR_COLORS = ['#06D6A0','#FFE135','#9B5DE5','#FF3B5C'];
+  // index 0 = last life (mint), index 3 = full (strawberry)
+  const FLAVOR_NAMES  = ['Mint','Lemon','Grape','Strawberry'];
+  const LOLLIPOP_BASE_R = 48;
+  const STICK_W = 10;
+  const SNAP_DEGREES = 45;
+  const MAX_LIVES = 4;
+
+  // ─── PERSISTENT DATA ───────────────────────────────────────────────────────
+  let bestScore = parseInt(localStorage.getItem('chomped_best') || '0', 10);
+  const params = new URLSearchParams(location.search);
+  const challengeScore = parseInt(params.get('challenge') || '0', 10);
+
+  // ─── GAME STATE ────────────────────────────────────────────────────────────
+  let state = 'start'; // 'start' | 'playing' | 'gameover'
+  let score, lives, comboCount, comboMult, rings, particles, scorePopups;
+  let lollipopAngle, targetAngle, bgHue, bgCycling;
+  let gameOverTimer, canRetry;
+  let shakeX, shakeY, shakeDur, shakeMax;
+  let zoomScale, zoomTarget, zoomSpeed;
+  let crackTimer;
+  let stickPhysics; // { y, vy, active }
+  let goCardY, goCardTargetY;
+  let lastSpawnTime, spawnInterval;
+  let frameTime, lastTime;
+  let ringIdCounter;
+  let goldenRestoreActive;
+  let streakShieldActive;
+  let explodeParticles; // game over explosion
+  let bgFlash; // { alpha, active }
+  let pulseTick; // for mint layer pulse
+  let animatingGoTitle; // for CHOMPED shake-in animation on game over
+
+  function initGame() {
+    score          = 0;
+    lives          = MAX_LIVES;
+    comboCount     = 0;
+    comboMult      = 1;
+    rings          = [];
+    particles      = [];
+    scorePopups    = [];
+    explodeParticles = [];
+    lollipopAngle  = 0;
+    targetAngle    = 0;
+    bgHue          = 250;
+    bgCycling      = false;
+    shakeX         = 0; shakeY = 0; shakeDur = 0; shakeMax = 0;
+    zoomScale      = 1; zoomTarget = 1; zoomSpeed = 0;
+    crackTimer     = 0;
+    stickPhysics   = { active: false, x: 0, y: 0, vy: 0, angle: 0, va: 0 };
+    goCardY        = H + 200;
+    goCardTargetY  = H * 0.52;
+    lastSpawnTime  = 0;
+    spawnInterval  = 2500;
+    ringIdCounter  = 0;
+    goldenRestoreActive = false;
+    streakShieldActive  = false;
+    bgFlash        = { alpha: 0, active: false };
+    pulseTick      = 0;
+    animatingGoTitle = false;
+    gameOverTimer  = 0;
+    canRetry       = false;
+  }
+
+  // ─── DIFFICULTY ────────────────────────────────────────────────────────────
+  function getDifficulty() {
+    const s = score;
+    if (s < 15)  return { maxRings: 1, gapDeg: 140, speed: 0.55, spinSelf: false, interval: 2500 };
+    if (s < 40)  return { maxRings: 2, gapDeg: 110, speed: 0.75, spinSelf: false, interval: 2000 };
+    if (s < 80)  return { maxRings: 2, gapDeg: 90,  speed: 0.90, spinSelf: true,  interval: 1700 };
+    if (s < 140) return { maxRings: 3, gapDeg: 75,  speed: 1.05, spinSelf: true,  interval: 1400, frenzy: true };
+    return             { maxRings: 3, gapDeg: 60,  speed: 1.20, spinSelf: true,  interval: 1200, frenzy: true };
+  }
+
+  // ─── RING FACTORY ──────────────────────────────────────────────────────────
+  function spawnRing() {
+    const diff = getDifficulty();
+    const maxR = Math.min(W, H) * 0.9;
+    const minR = LOLLIPOP_BASE_R * lives * 1.5 + 60;
+
+    // avoid spawning if already at max rings (excluding golden)
+    const activeNormal = rings.filter(r => !r.golden).length;
+    if (activeNormal >= diff.maxRings) return;
+
+    const isGolden = score >= 140 && Math.random() < 0.07;
+    const isFast   = diff.frenzy && !isGolden && Math.random() < 0.25;
+
+    const gapCount = score < 15 ? 1 : 2;
+    const gapDeg   = isGolden ? 180 : diff.gapDeg;
+    const gapRad   = gapDeg * Math.PI / 180;
+
+    // build gap zones: evenly distributed
+    const gaps = [];
+    const step = (Math.PI * 2) / gapCount;
+    const baseOffset = Math.random() * Math.PI * 2;
+    for (let i = 0; i < gapCount; i++) {
+      gaps.push(baseOffset + step * i);
+    }
+
+    const speed = isFast ? diff.speed * 1.5 : diff.speed;
+    const selfSpin = diff.spinSelf ? (Math.random() < 0.5 ? 0.018 : -0.018) : 0;
+
+    rings.push({
+      id:       ringIdCounter++,
+      r:        maxR,
+      minR:     LOLLIPOP_BASE_R * 0.9,
+      speed:    speed * 0.012 * (maxR / 380),
+      gaps,
+      gapRad,
+      rotation: 0,
+      selfSpin,
+      golden:   isGolden,
+      fast:     isFast,
+      warned:   false,
+      warnAlpha: 0,
+      thickness: isGolden ? 8 : 12,
+      hue:      isGolden ? 50 : (Math.random() * 360 | 0),
+      alive:    true,
+      passed:   false,
+    });
+  }
+
+  // ─── LOLLIPOP DRAWING ──────────────────────────────────────────────────────
+  function drawLollipop(cx, cy) {
+    const layerCount = lives;
+    pulseTick += 0.08;
+
+    // stick
+    const stickLen = H * 0.25;
+    const stickGrad = ctx.createLinearGradient(cx - STICK_W/2, cy, cx + STICK_W/2, cy);
+    stickGrad.addColorStop(0, '#FFF3E0');
+    stickGrad.addColorStop(1, '#D4B896');
+    ctx.save();
+    ctx.strokeStyle = stickGrad;
+    ctx.lineWidth   = STICK_W;
+    ctx.lineCap     = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + LOLLIPOP_BASE_R * 0.85);
+    ctx.lineTo(cx, cy + stickLen);
+    ctx.stroke();
+    ctx.restore();
+
+    // candy layers (outermost first, so inner paints on top)
+    for (let i = 0; i < layerCount; i++) {
+      const layerIndex = i; // 0 = innermost (last life)
+      const r = LOLLIPOP_BASE_R * (0.45 + 0.55 * (layerIndex + 1) / MAX_LIVES);
+      const color = FLAVOR_COLORS[layerIndex];
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(lollipopAngle);
+
+      // glow on last layer
+      if (layerIndex === 0 && layerCount === 1) {
+        const pulseGlow = 12 + Math.sin(pulseTick) * 8;
+        ctx.shadowBlur  = pulseGlow;
+        ctx.shadowColor = color;
+      }
+
+      // glossy radial gradient
+      const grad = ctx.createRadialGradient(-r*0.3, -r*0.3, r*0.05, 0, 0, r);
+      grad.addColorStop(0,   lighten(color, 40));
+      grad.addColorStop(0.4, color);
+      grad.addColorStop(1,   darken(color, 25));
+
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // spiral decoration lines
+      ctx.globalAlpha = 0.25;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth   = 2;
+      for (let s = 0; s < 3; s++) {
+        ctx.beginPath();
+        ctx.arc(0, 0, r * (0.3 + s * 0.22), 0, Math.PI * 1.2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      ctx.shadowBlur  = 0;
+      ctx.restore();
+    }
+
+    // shine highlight
+    ctx.save();
+    ctx.translate(cx, cy);
+    const shineGrad = ctx.createRadialGradient(-LOLLIPOP_BASE_R*0.25, -LOLLIPOP_BASE_R*0.25, 2, -LOLLIPOP_BASE_R*0.1, -LOLLIPOP_BASE_R*0.1, LOLLIPOP_BASE_R*0.45);
+    shineGrad.addColorStop(0, 'rgba(255,255,255,0.6)');
+    shineGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.beginPath();
+    ctx.arc(0, 0, LOLLIPOP_BASE_R * (0.45 + 0.55 * lives / MAX_LIVES), 0, Math.PI * 2);
+    ctx.fillStyle = shineGrad;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ─── RING DRAWING ──────────────────────────────────────────────────────────
+  function drawRing(ring, cx, cy) {
+    const { r, gaps, gapRad, rotation, golden, fast, hue, thickness, warnAlpha } = ring;
+
+    // fast ring warning pulse
+    if (fast && warnAlpha > 0) {
+      ctx.save();
+      ctx.globalAlpha = warnAlpha * 0.35;
+      const warnGrad = ctx.createRadialGradient(cx, cy, r*0.3, cx, cy, r*1.1);
+      warnGrad.addColorStop(0, 'rgba(255,30,30,0)');
+      warnGrad.addColorStop(1, 'rgba(255,30,30,0.8)');
+      ctx.fillStyle = warnGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 1.1, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // draw tooth arcs (solid arcs between gaps)
+    const n = gaps.length;
+    const toothColor = golden ? `hsl(50,100%,65%)` : `hsl(${hue},90%,65%)`;
+    const glowColor  = golden ? `hsl(50,100%,80%)` : `hsl(${hue},100%,70%)`;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.shadowBlur  = golden ? 18 : 12;
+    ctx.shadowColor = glowColor;
+    ctx.strokeStyle = toothColor;
+    ctx.lineWidth   = thickness;
+    ctx.lineCap     = 'round';
+
+    // build gap segments
+    const gapSegs = gaps.map(g => {
+      const start = (g + rotation) - gapRad / 2;
+      const end   = (g + rotation) + gapRad / 2;
+      return { start, end };
+    });
+
+    // draw tooth arcs: from end of one gap to start of next
+    for (let i = 0; i < n; i++) {
+      const fromEnd = gapSegs[i].end;
+      const toStart = gapSegs[(i + 1) % n].start;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, fromEnd, toStart);
+      ctx.stroke();
+
+      // tooth tips — jagged effect
+      const midAngle = (fromEnd + toStart) / 2;
+      const toothCount = 3;
+      for (let t = 0; t < toothCount; t++) {
+        const ta = fromEnd + (toStart - fromEnd) * (t + 0.5) / toothCount;
+        const inner = r - thickness * 0.8;
+        const outer = r + thickness * 0.4;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ta) * inner, Math.sin(ta) * inner);
+        ctx.lineTo(Math.cos(ta) * outer, Math.sin(ta) * outer);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = lighten(toothColor, 20);
+        ctx.stroke();
+      }
+      ctx.lineWidth = thickness;
+      ctx.strokeStyle = toothColor;
+    }
+
+    // gap safety glow
+    ctx.shadowBlur = 0;
+    for (let i = 0; i < n; i++) {
+      const { start, end } = gapSegs[i];
+      ctx.globalAlpha = 0.18;
+      ctx.strokeStyle = '#00FF88';
+      ctx.lineWidth   = thickness + 6;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, start, end);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // golden ring special glow
+    if (golden) {
+      ctx.globalAlpha = 0.4 + 0.2 * Math.sin(Date.now() * 0.005);
+      ctx.shadowBlur  = 30;
+      ctx.shadowColor = '#FFD700';
+      ctx.strokeStyle = '#FFD700';
+      ctx.lineWidth   = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.shadowBlur  = 0;
+    }
+    ctx.restore();
+  }
+
+  // ─── PARTICLES ─────────────────────────────────────────────────────────────
+  function spawnShards(cx, cy, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 2 + Math.random() * 5;
+      particles.push({
+        x: cx, y: cy,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 1, decay: 0.025 + Math.random() * 0.02,
+        size: 3 + Math.random() * 6,
+        color,
+        rotation: Math.random() * Math.PI * 2,
+        va: (Math.random() - 0.5) * 0.2,
+        shape: Math.random() < 0.5 ? 'rect' : 'tri',
+        gravity: 0.12,
+      });
+    }
+  }
+
+  function spawnExplosion(cx, cy) {
+    const colors = FLAVOR_COLORS;
+    for (let i = 0; i < 40; i++) {
+      const a   = (i / 40) * Math.PI * 2;
+      const spd = 3 + Math.random() * 7;
+      explodeParticles.push({
+        x: cx, y: cy,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 2,
+        life: 1, decay: 0.012 + Math.random() * 0.01,
+        size: 4 + Math.random() * 8,
+        color: colors[Math.floor(Math.random() * colors.length)],
+        rotation: Math.random() * Math.PI * 2,
+        va: (Math.random() - 0.5) * 0.18,
+        gravity: 0.15,
+      });
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x  += p.vx;
+      p.y  += p.vy;
+      p.vy += p.gravity;
+      p.rotation += p.va;
+      p.life -= p.decay;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    for (let i = explodeParticles.length - 1; i >= 0; i--) {
+      const p = explodeParticles[i];
+      p.x  += p.vx;
+      p.y  += p.vy;
+      p.vy += p.gravity;
+      p.rotation += p.va;
+      p.life -= p.decay;
+      if (p.life <= 0) explodeParticles.splice(i, 1);
+    }
+  }
+
+  function drawParticle(p) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rotation);
+    ctx.fillStyle = p.color;
+    if (p.shape === 'rect') {
+      ctx.fillRect(-p.size/2, -p.size/2, p.size, p.size * 0.6);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(0, -p.size/2);
+      ctx.lineTo(p.size/2, p.size/2);
+      ctx.lineTo(-p.size/2, p.size/2);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ─── SCORE POPUPS ──────────────────────────────────────────────────────────
+  function spawnScorePopup(cx, cy, text, color) {
+    scorePopups.push({ x: cx, y: cy, vy: -2, text, color, life: 1, decay: 0.022 });
+  }
+
+  function updateScorePopups(dt) {
+    for (let i = scorePopups.length - 1; i >= 0; i--) {
+      const p = scorePopups[i];
+      p.y  += p.vy;
+      p.life -= p.decay;
+      if (p.life <= 0) scorePopups.splice(i, 1);
+    }
+  }
+
+  function drawScorePopups() {
+    for (const p of scorePopups) {
+      ctx.save();
+      ctx.globalAlpha = p.life;
+      ctx.font        = `bold ${20 + (1 - p.life) * 4}px Arial Black, Arial, sans-serif`;
+      ctx.fillStyle   = p.color;
+      ctx.textAlign   = 'center';
+      ctx.shadowBlur  = 8;
+      ctx.shadowColor = p.color;
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.restore();
+    }
+  }
+
+  // ─── SCREEN SHAKE ──────────────────────────────────────────────────────────
+  function triggerShake(magnitude, duration) {
+    shakeMax = magnitude; shakeDur = duration;
+  }
+
+  function updateShake() {
+    if (shakeDur > 0) {
+      shakeDur--;
+      const frac = shakeDur / shakeMax;
+      shakeX = (Math.random() - 0.5) * shakeMax * frac;
+      shakeY = (Math.random() - 0.5) * shakeMax * frac;
+    } else {
+      shakeX = 0; shakeY = 0;
+    }
+  }
+
+  // ─── COLLISION DETECTION ───────────────────────────────────────────────────
+  function checkCollisions(cx, cy) {
+    const lollipopR = LOLLIPOP_BASE_R * (0.45 + 0.55 * lives / MAX_LIVES);
+
+    for (let i = rings.length - 1; i >= 0; i--) {
+      const ring = rings[i];
+      if (ring.passed || !ring.alive) continue;
+
+      // ring reached lollipop outer boundary
+      if (ring.r <= lollipopR + ring.thickness / 2 + 4) {
+        // check each gap: is lollipop angle inside a gap?
+        let inGap = false;
+        for (const gBase of ring.gaps) {
+          const gCenter = gBase + ring.rotation;
+          // lollipop is at angle=0 in local space (center of canvas)
+          // We need to check if angle 0 (or rather the "body direction") is within a gap
+          // Since lollipop rotates, gaps are in world space, lollipop "occupies" lollipopAngle
+          // The lollipop body fills a wide arc — we treat it as a point at its center for simplicity
+          // Gap: (gCenter - gapRad/2) to (gCenter + gapRad/2)
+          let diff = normalizeAngle(lollipopAngle - gCenter);
+          if (Math.abs(diff) < ring.gapRad / 2) {
+            inGap = true;
+            break;
+          }
+        }
+
+        ring.passed = true;
+        ring.alive  = false;
+
+        if (inGap) {
+          // Clean pass
+          if (ring.golden) {
+            // restore life
+            if (lives < MAX_LIVES) {
+              lives++;
+              spawnScorePopup(cx, cy - 80, '+LIFE!', '#FFD700');
+              triggerShake(3, 8);
+            } else {
+              spawnScorePopup(cx, cy - 80, '+500!', '#FFD700');
+              score += 500;
+            }
+          } else {
+            const gained = comboMult;
+            score += gained;
+            comboCount++;
+            // update combo
+            if      (comboCount >= 20) comboMult = 5;
+            else if (comboCount >= 15) comboMult = 3;
+            else if (comboCount >= 10) comboMult = 2;
+            else                       comboMult = 1;
+            streakShieldActive = comboMult >= 3;
+
+            const popText = comboMult > 1 ? `+${gained} ×${comboMult}` : `+${gained}`;
+            const popColor = ring.golden ? '#FFD700' : `hsl(${ring.hue},100%,70%)`;
+            spawnScorePopup(cx, cy - 70, popText, popColor);
+            spawnShards(cx, cy, popColor, 10);
+
+            // flash ring expand
+            particles.push({
+              x: cx, y: cy, isFlash: true,
+              r: lollipopR, maxR: lollipopR + 60,
+              life: 1, decay: 0.06,
+              color: popColor,
+            });
+          }
+          bgCycling = comboMult >= 3;
+        } else {
+          // CHOMP!
+          if (streakShieldActive && comboMult >= 3) {
+            // shield absorbs
+            streakShieldActive = false;
+            comboMult = 1;
+            comboCount = 0;
+            spawnScorePopup(cx, cy - 80, 'SHIELD!', '#00FFAA');
+            triggerShake(4, 10);
+          } else {
+            lives--;
+            comboCount = 0;
+            comboMult  = 1;
+            streakShieldActive = false;
+            bgCycling  = false;
+            triggerShake(6, 16);
+            crackTimer = 8;
+            zoomScale  = 1; zoomTarget = 1.08; zoomSpeed = 0.012;
+            spawnShards(cx, cy, FLAVOR_COLORS[lives] || '#FF3B5C', 20);
+            spawnScorePopup(cx, cy - 80, 'CHOMP!', '#FF3B5C');
+
+            if (lives <= 0) {
+              triggerGameOver(cx, cy);
+              return;
+            }
+          }
+        }
+
+        rings.splice(i, 1);
+      }
+    }
+  }
+
+  function triggerGameOver(cx, cy) {
+    state = 'gameover';
+    if (score > bestScore) {
+      bestScore = score;
+      localStorage.setItem('chomped_best', bestScore);
+    }
+    spawnExplosion(cx, cy);
+    stickPhysics = {
+      active: true,
+      x: cx, y: cy + LOLLIPOP_BASE_R * 0.85,
+      vy: -6, vx: (Math.random() - 0.5) * 3,
+      angle: 0, va: (Math.random() - 0.5) * 0.15,
+      bounced: false,
+    };
+    bgFlash = { alpha: 1, active: true };
+    goCardY = H + 200;
+    gameOverTimer = 0;
+    canRetry = false;
+    animatingGoTitle = true;
+  }
+
+  // ─── HELPERS ───────────────────────────────────────────────────────────────
+  function normalizeAngle(a) {
+    while (a >  Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  }
+
+  function lighten(hex, amount) {
+    return adjustColor(hex, amount);
+  }
+  function darken(hex, amount) {
+    return adjustColor(hex, -amount);
+  }
+  function adjustColor(hex, amount) {
+    const c = parseInt(hex.replace('#',''), 16);
+    const r = Math.min(255, Math.max(0, (c >> 16) + amount));
+    const g = Math.min(255, Math.max(0, ((c >> 8) & 0xFF) + amount));
+    const b = Math.min(255, Math.max(0, (c & 0xFF) + amount));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  // ─── INPUT ─────────────────────────────────────────────────────────────────
+  function handleInput() {
+    if (state === 'start') {
+      initGame();
+      state = 'playing';
+      return;
+    }
+    if (state === 'gameover' && canRetry) {
+      initGame();
+      state = 'playing';
+      return;
+    }
+    if (state === 'playing') {
+      targetAngle += SNAP_DEGREES * Math.PI / 180;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    // check challenge / share button
+    if (state === 'gameover' && canRetry) {
+      const bx = W/2, by = goCardY + 155, bw = W*0.75, bh = 52;
+      const mx = e.offsetX, my = e.offsetY;
+      // share button area
+      const sx = W/2, sy = goCardY + 220, sw = W*0.55, sh = 40;
+      if (mx > sx-sw/2 && mx < sx+sw/2 && my > sy-sh/2 && my < sy+sh/2) {
+        doShare();
+        return;
+      }
+    }
+    handleInput();
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      handleInput();
+    }
+  });
+
+  function doShare() {
+    const text = score < 10
+      ? `I lasted ${score} rings before getting CHOMPED 😭`
+      : score > 50
+      ? `I survived ${score} rings. The lollipop lives. 🍭🔥`
+      : `I dodged ${score} rings in CHOMPED! Can you beat me? 🍭`;
+    const url = location.origin + location.pathname + `?challenge=${score}`;
+    if (navigator.share) {
+      navigator.share({ title: 'CHOMPED', text, url }).catch(() => {});
+    } else {
+      navigator.clipboard && navigator.clipboard.writeText(url).catch(() => {});
+      alert('Challenge link copied!');
+    }
+  }
+
+  // ─── DRAW BACKGROUND ───────────────────────────────────────────────────────
+  function drawBackground() {
+    let bg1, bg2;
+    if (bgCycling) {
+      bgHue = (bgHue + 0.3) % 360;
+      bg1 = `hsl(${bgHue},40%,6%)`;
+      bg2 = `hsl(${(bgHue+40)%360},50%,10%)`;
+    } else {
+      bg1 = '#0D0D1A';
+      bg2 = '#1A1030';
+    }
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, bg1);
+    grad.addColorStop(1, bg2);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ─── DRAW HUD ──────────────────────────────────────────────────────────────
+  function drawHUD(cx, cy) {
+    // score
+    ctx.save();
+    ctx.font      = 'bold 32px Arial Black, Arial, sans-serif';
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(255,255,255,0.3)';
+    ctx.fillText(score, cx, 50);
+    ctx.shadowBlur = 0;
+
+    // best score (faint)
+    if (bestScore > 0 && bestScore !== score) {
+      ctx.font      = '14px Arial, sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.3)';
+      ctx.fillText(`Best: ${bestScore}`, cx, 70);
+    }
+    ctx.restore();
+
+    // lives (candy layer indicators)
+    const dotR = 8;
+    const totalDotW = MAX_LIVES * (dotR*2 + 4) - 4;
+    const startX = cx - totalDotW / 2;
+    for (let i = 0; i < MAX_LIVES; i++) {
+      const dx = startX + i * (dotR*2+4) + dotR;
+      const dy = H - 30;
+      ctx.beginPath();
+      ctx.arc(dx, dy, dotR, 0, Math.PI*2);
+      if (i < lives) {
+        ctx.fillStyle = FLAVOR_COLORS[i];
+        ctx.shadowBlur = 10; ctx.shadowColor = FLAVOR_COLORS[i];
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.15)';
+        ctx.shadowBlur = 0;
+      }
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // combo indicator
+    if (comboMult > 1) {
+      ctx.save();
+      ctx.font      = 'bold 18px Arial Black, Arial, sans-serif';
+      ctx.fillStyle = `hsl(${(Date.now()*0.1)%360},100%,70%)`;
+      ctx.textAlign = 'left';
+      ctx.shadowBlur = 12; ctx.shadowColor = '#FF9900';
+      ctx.fillText(`×${comboMult} COMBO`, 16, 50);
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    // streak shield
+    if (streakShieldActive) {
+      ctx.save();
+      ctx.font      = '13px Arial, sans-serif';
+      ctx.fillStyle = '#00FFAA';
+      ctx.textAlign = 'left';
+      ctx.shadowBlur = 8; ctx.shadowColor = '#00FFAA';
+      ctx.fillText('🛡 STREAK SHIELD', 16, 72);
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    // challenge ghost ring
+    if (challengeScore > 0) {
+      const ghostR = 40 + challengeScore * 2.5;
+      if (ghostR < Math.min(W,H)) {
+        ctx.save();
+        ctx.setLineDash([6,8]);
+        ctx.strokeStyle = 'rgba(255,200,0,0.35)';
+        ctx.lineWidth   = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.min(ghostR, Math.min(W,H)*0.45), 0, Math.PI*2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font      = '11px Arial, sans-serif';
+        ctx.fillStyle = 'rgba(255,200,0,0.4)';
+        ctx.textAlign = 'center';
+        ctx.fillText(`Challenge: ${challengeScore}`, cx, cy - Math.min(ghostR, Math.min(W,H)*0.45) - 6);
+        ctx.restore();
+      }
+    }
+  }
+
+  // ─── DRAW CRACK OVERLAY ────────────────────────────────────────────────────
+  function drawCrack() {
+    if (crackTimer <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = crackTimer / 8 * 0.85;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth   = 2;
+    const cx = W/2, cy = H/2;
+    // 3 jagged lines
+    const cracks = [
+      [[cx, cy], [cx-40, cy-90], [cx-20, cy-110], [cx-60, cy-180]],
+      [[cx, cy], [cx+50, cy-70], [cx+80, cy-50], [cx+120, cy-130]],
+      [[cx, cy], [cx-10, cy+60], [cx+30, cy+100], [cx+10, cy+160]],
+    ];
+    for (const pts of cracks) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.stroke();
+    }
+    ctx.restore();
+    crackTimer--;
+  }
+
+  // ─── START SCREEN ──────────────────────────────────────────────────────────
+  function drawStartScreen() {
+    const cx = W/2, cy = H/2;
+
+    // floating lollipop demo
+    const bob = Math.sin(Date.now() * 0.002) * 8;
+    const lcy = cy - 60 + bob;
+
+    // draw a static full lollipop
+    lives = MAX_LIVES;
+    lollipopAngle = Math.sin(Date.now() * 0.0015) * 0.3;
+    drawLollipop(cx, lcy);
+
+    // title
+    ctx.save();
+    const titleY = lcy - LOLLIPOP_BASE_R - 60;
+    ctx.font      = 'bold 56px Arial Black, Arial, sans-serif';
+    ctx.textAlign = 'center';
+    const titleGrad = ctx.createLinearGradient(cx-120, titleY, cx+120, titleY);
+    titleGrad.addColorStop(0,   '#FF3B5C');
+    titleGrad.addColorStop(0.5, '#FFE135');
+    titleGrad.addColorStop(1,   '#9B5DE5');
+    ctx.fillStyle  = titleGrad;
+    ctx.shadowBlur = 20; ctx.shadowColor = '#FF3B5C';
+    ctx.fillText('CHOMPED', cx, titleY);
+    ctx.shadowBlur = 0;
+
+    // tagline
+    ctx.font      = '15px Arial, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('Spin to survive. Dodge the teeth.', cx, titleY + 28);
+    ctx.restore();
+
+    // flavor layer dots legend
+    const legendY = lcy + LOLLIPOP_BASE_R + 50;
+    ctx.save();
+    ctx.font      = '13px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText('4 candy layers = 4 lives', cx, legendY);
+    ctx.restore();
+
+    // tap prompt
+    const pulse = 0.7 + 0.3 * Math.sin(Date.now() * 0.004);
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.font        = 'bold 22px Arial Black, Arial, sans-serif';
+    ctx.textAlign   = 'center';
+    ctx.fillStyle   = '#FFFFFF';
+    ctx.shadowBlur  = 16; ctx.shadowColor = '#FFFFFF';
+    ctx.fillText('TAP TO START', cx, legendY + 50);
+    ctx.shadowBlur = 0;
+    ctx.restore();
+
+    // best score
+    if (bestScore > 0) {
+      ctx.save();
+      ctx.font      = '14px Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,220,50,0.8)';
+      ctx.fillText(`Best: ${bestScore} rings`, cx, legendY + 80);
+      ctx.restore();
+    }
+
+    // spacebar hint (desktop)
+    ctx.save();
+    ctx.font      = '12px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.fillText('SPACE / ENTER to rotate', cx, H - 50);
+    ctx.restore();
+  }
+
+  // ─── GAME OVER SCREEN ──────────────────────────────────────────────────────
+  function drawGameOverScreen() {
+    const cx = W/2;
+    const now = Date.now();
+
+    // bg flash
+    if (bgFlash.active) {
+      if (bgFlash.alpha > 0) {
+        ctx.save();
+        ctx.globalAlpha = bgFlash.alpha;
+        ctx.fillStyle   = '#FFFFFF';
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+        bgFlash.alpha -= 0.05;
+      } else {
+        bgFlash.active = false;
+      }
+      // tint maroon after
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.3, (1 - bgFlash.alpha) * 0.3);
+      ctx.fillStyle   = '#4A0010';
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    // stick falls
+    if (stickPhysics.active) {
+      stickPhysics.y  += stickPhysics.vy;
+      stickPhysics.x  += stickPhysics.vx;
+      stickPhysics.vy += 0.4;
+      stickPhysics.angle += stickPhysics.va;
+      if (stickPhysics.y > H - 40) {
+        stickPhysics.y  = H - 40;
+        stickPhysics.vy = -stickPhysics.vy * 0.4;
+        stickPhysics.va *= 0.5;
+        if (Math.abs(stickPhysics.vy) < 1) stickPhysics.active = false;
+      }
+      ctx.save();
+      ctx.translate(stickPhysics.x, stickPhysics.y);
+      ctx.rotate(stickPhysics.angle);
+      ctx.strokeStyle = '#FFF3E0';
+      ctx.lineWidth   = STICK_W;
+      ctx.lineCap     = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, H * 0.25);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // CHOMPED title shake
+    const cardX = cx;
+    const titleY = goCardY - 120;
+    if (animatingGoTitle && gameOverTimer > 10) {
+      const shakeAmt = Math.max(0, 8 - (gameOverTimer - 10) * 0.4);
+      const sx = (Math.random()-0.5) * shakeAmt;
+      ctx.save();
+      ctx.font      = 'bold 60px Arial Black, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#FF3B5C';
+      ctx.shadowBlur = 25; ctx.shadowColor = '#FF3B5C';
+      ctx.fillText('CHOMPED', cardX + sx, titleY);
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    // score card slide-up
+    goCardY += (goCardTargetY - goCardY) * 0.1;
+
+    const cardW = W * 0.82;
+    const cardH = 200;
+    const cardLeft = cx - cardW/2;
+    const cardTop  = goCardY - cardH/2;
+
+    // card background
+    ctx.save();
+    ctx.beginPath();
+    roundRect(ctx, cardLeft, cardTop, cardW, cardH, 18);
+    const cardGrad = ctx.createLinearGradient(cardLeft, cardTop, cardLeft, cardTop + cardH);
+    cardGrad.addColorStop(0, '#1E0A2E');
+    cardGrad.addColorStop(1, '#0D0D1A');
+    ctx.fillStyle = cardGrad;
+    ctx.shadowBlur = 30; ctx.shadowColor = 'rgba(155,93,229,0.5)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(155,93,229,0.6)';
+    ctx.lineWidth   = 1.5;
+    ctx.stroke();
+    ctx.shadowBlur  = 0;
+    ctx.restore();
+
+    // score text
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font      = '14px Arial, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText('YOUR SCORE', cx, goCardY - 55);
+
+    ctx.font      = `bold ${score > 999 ? 52 : 64}px Arial Black, Arial, sans-serif`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.shadowBlur = 12; ctx.shadowColor = '#FF3B5C';
+    ctx.fillText(score, cx, goCardY - 10);
+    ctx.shadowBlur = 0;
+
+    ctx.font      = '14px Arial, sans-serif';
+    ctx.fillStyle = 'rgba(255,220,80,0.8)';
+    ctx.fillText(`Best: ${bestScore}`, cx, goCardY + 20);
+
+    if (bestScore > score && (bestScore - score) > 0) {
+      ctx.font      = '12px Arial, sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillText(`${bestScore - score} rings from your best`, cx, goCardY + 42);
+    }
+    ctx.restore();
+
+    // retry button
+    if (canRetry) {
+      const btnY  = goCardY + 95;
+      const btnW  = cardW * 0.85;
+      const btnH  = 52;
+      const btnX  = cx - btnW/2;
+
+      const btnPulse = 0.85 + 0.15 * Math.sin(now * 0.005);
+      ctx.save();
+      ctx.globalAlpha = btnPulse;
+      ctx.beginPath();
+      roundRect(ctx, btnX, btnY - btnH/2, btnW, btnH, 12);
+      const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY);
+      btnGrad.addColorStop(0, '#FF3B5C');
+      btnGrad.addColorStop(1, '#9B5DE5');
+      ctx.fillStyle  = btnGrad;
+      ctx.shadowBlur = 20; ctx.shadowColor = '#FF3B5C';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 1;
+
+      ctx.font      = 'bold 20px Arial Black, Arial, sans-serif';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.fillText('TAP TO RETRY', cx, btnY + 7);
+      ctx.restore();
+
+      // share button
+      const shareY = goCardY + 160;
+      ctx.save();
+      ctx.font      = '14px Arial, sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.textAlign = 'center';
+      ctx.shadowBlur = 8; ctx.shadowColor = 'rgba(255,255,255,0.3)';
+      ctx.fillText('Challenge a Friend 🍭', cx, shareY);
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  }
+
+  // ─── ROUNDRECT HELPER ──────────────────────────────────────────────────────
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  // ─── FLASH RING (particle type) ────────────────────────────────────────────
+  function drawFlashRings() {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      if (!p.isFlash) continue;
+      p.r += 2.5;
+      p.life -= p.decay;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      ctx.save();
+      ctx.globalAlpha = p.life * 0.7;
+      ctx.strokeStyle = p.color;
+      ctx.lineWidth   = 3;
+      ctx.shadowBlur  = 15; ctx.shadowColor = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  }
+
+  // ─── MAIN GAME LOOP ────────────────────────────────────────────────────────
+  let then = 0;
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    const dt = Math.min(ts - then, 50);
+    then = ts;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // center
+    const cx = W / 2;
+    const cy = H * 0.42;
+
+    if (state === 'start') {
+      drawBackground();
+      bgCycling = false;
+      drawStartScreen();
+      updateParticles(dt);
+      for (const p of particles) { if (!p.isFlash) drawParticle(p); }
+      return;
+    }
+
+    if (state === 'gameover') {
+      bgCycling = false;
+      drawBackground();
+      gameOverTimer++;
+      if (gameOverTimer > 90 && !canRetry) canRetry = true; // ~1.5s at 60fps
+
+      updateParticles(dt);
+      for (const p of explodeParticles) drawParticle(p);
+      for (const p of particles) { if (!p.isFlash) drawParticle(p); }
+      drawGameOverScreen();
+      return;
+    }
+
+    // ── PLAYING ──
+    // shake transform
+    updateShake();
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    // zoom
+    if (zoomScale !== zoomTarget) {
+      zoomScale += (zoomTarget - zoomScale) * zoomSpeed;
+      if (Math.abs(zoomScale - zoomTarget) < 0.001) {
+        if (zoomTarget > 1) { zoomTarget = 1.0; }
+        else { zoomScale = 1; zoomTarget = 1; }
+      }
+    }
+    if (zoomScale !== 1) {
+      ctx.translate(cx, cy);
+      ctx.scale(zoomScale, zoomScale);
+      ctx.translate(-cx, -cy);
+    }
+
+    drawBackground();
+
+    // spawn rings
+    const diff = getDifficulty();
+    if (ts - lastSpawnTime > diff.interval) {
+      lastSpawnTime = ts;
+      spawnInterval = diff.interval;
+      spawnRing();
+      // possibly spawn second ring
+      if (diff.maxRings > 1 && rings.filter(r => !r.golden).length < diff.maxRings && Math.random() < 0.4) {
+        setTimeout(() => { if (state === 'playing') spawnRing(); }, diff.interval * 0.55);
+      }
+    }
+
+    // update rings
+    for (const ring of rings) {
+      ring.r -= ring.speed;
+      ring.rotation += ring.selfSpin;
+      if (ring.fast && ring.r < 300 && ring.r > 200) {
+        ring.warnAlpha = Math.sin(ts * 0.012) * 0.5 + 0.5;
+      } else {
+        ring.warnAlpha = 0;
+      }
+    }
+
+    // draw rings
+    for (const ring of rings) {
+      if (ring.alive && ring.r > 0) drawRing(ring, cx, cy);
+    }
+
+    // lollipop rotation easing
+    lollipopAngle += (targetAngle - lollipopAngle) * 0.22;
+
+    // draw flash rings
+    drawFlashRings();
+
+    // draw lollipop
+    drawLollipop(cx, cy);
+
+    // particles
+    updateParticles(dt);
+    for (const p of particles) { if (!p.isFlash) drawParticle(p); }
+
+    // score popups
+    updateScorePopups(dt);
+    drawScorePopups();
+
+    // crack overlay
+    drawCrack();
+
+    // collision
+    checkCollisions(cx, cy);
+
+    // HUD
+    drawHUD(cx, cy);
+
+    // cleanup dead rings
+    rings = rings.filter(r => r.alive && r.r > 0);
+
+    ctx.restore(); // shake/zoom
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
